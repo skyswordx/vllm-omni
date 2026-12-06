@@ -117,6 +117,10 @@ guide: |
   - RTX 5060 Ti 16 GB qualification requires the
     [hardware profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/OpenMOSS/MOSS-TTS-Realtime-RTX5060Ti-16GB.md).
     The stock deployment ran out of memory in that qualification.
+  - RTX 5060 Laptop 8 GB qualification requires the
+    [8 GB hardware profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/OpenMOSS/MOSS-TTS-Realtime-RTX5060-Laptop-8GB.md)
+    (Stage 1 `load_encoder=False`, FP8 Talker with CUDA Graph and 256 MiB KV @ 2048,
+    CPU reference encoder, and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`).
   - Shares the `OpenMOSS-Team/MOSS-Audio-Tokenizer` codec (~7 GB, auto-downloaded;
     override with `MOSS_TTS_CODEC_PATH`).
 
