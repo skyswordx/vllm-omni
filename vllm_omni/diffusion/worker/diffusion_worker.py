@@ -457,6 +457,8 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    _incomplete_weight_update: bool = False
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 
@@ -1140,6 +1142,14 @@ class DiffusionWorker:
             raise RuntimeError("Weight transfer engine not initialized. Set weight_transfer_config in engine args.")
         return self.weight_transfer_engine
 
+    def _is_inplace_weight_reload(self) -> bool:
+        runner = getattr(self, "model_runner", None)
+        pipeline = getattr(runner, "pipeline", None)
+        return getattr(pipeline, "supports_inplace_weight_reload", False) is True
+
+    def has_incomplete_weight_update(self) -> bool:
+        return self._incomplete_weight_update
+
     def init_weight_transfer_engine(self, init_info: dict) -> None:
         """Initialize weight transfer mechanism for diffusion stage.
 
@@ -1147,7 +1157,7 @@ class DiffusionWorker:
             init_info: Dictionary containing backend-specific initialization info
         """
         engine = self._get_weight_transfer_engine()
-        typed_init_info = engine.parse_init_info(init_info)
+        typed_init_info = engine.parse_init_info(getattr(init_info, "init_info", init_info))
         engine.init_transfer_engine(typed_init_info)
 
     def start_weight_update(self, update_id: str | None = None) -> None:
@@ -1159,16 +1169,20 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        inplace = self._is_inplace_weight_reload()
+        if not inplace and not callable(getattr(engine, "abort_weight_update", None)):
+            self._incomplete_weight_update = True
         try:
-            if update_id is not None:
-                from vllm_omni.lora.weight_transfer import _accepts_update_id
+            if not inplace:
+                if update_id is not None:
+                    from vllm_omni.lora.weight_transfer import _accepts_update_id
 
-                if _accepts_update_id(engine.start_weight_update):
-                    engine.start_weight_update(update_id=update_id)
+                    if _accepts_update_id(engine.start_weight_update):
+                        engine.start_weight_update(update_id=update_id)
+                    else:
+                        engine.start_weight_update()
                 else:
                     engine.start_weight_update()
-            else:
-                engine.start_weight_update()
         except BaseException:
             try:
                 engine.reset_weight_update_target()
@@ -1196,8 +1210,10 @@ class DiffusionWorker:
         engine = self._get_weight_transfer_engine()
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before update_weights.")
+        if self._is_inplace_weight_reload():
+            self._incomplete_weight_update = True
         try:
-            engine.update_weights(update_info)
+            engine.update_weights(getattr(update_info, "update_info", update_info))
         except BaseException as exc:
             from vllm_omni.lora.weight_transfer import MergedLoRAUpdateIDMismatchError
 
@@ -1216,13 +1232,25 @@ class DiffusionWorker:
                 )
             raise
 
-    def finish_weight_update(self) -> None:
+    def finish_weight_update(self, update_id: str | None = None) -> None:
         """Finish the current weight update session."""
         engine = self._get_weight_transfer_engine()
         if not self._weight_update_active:
             raise RuntimeError("finish_weight_update called without a matching start_weight_update.")
+        if update_id is not None:
+            if not isinstance(update_id, str) or not update_id.strip():
+                raise ValueError("update_id must be a non-empty string")
+            if getattr(self, "_weight_update_id", None) != update_id:
+                raise ValueError("finish_weight_update update_id does not match the active session")
         try:
-            engine.finish_weight_update()
+            if not self._is_inplace_weight_reload():
+                engine.finish_weight_update()
+            else:
+                consumer = getattr(engine, "_packed_consumer", None)
+                if consumer is not None:
+                    engine._packed_consumer = None
+                    consumer.close()
+            self._incomplete_weight_update = False
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
@@ -1251,9 +1279,16 @@ class DiffusionWorker:
         try:
             if callable(abort_fn):
                 abort_fn()
+                if not getattr(engine, "_last_abort_was_non_mutating", True):
+                    self._incomplete_weight_update = True
             else:
+                consumer = getattr(engine, "_packed_consumer", None)
+                if consumer is not None:
+                    engine._packed_consumer = None
+                    consumer.close()
                 engine.reset_weight_update_target()
         except Exception:
+            self._incomplete_weight_update = True
             logger.warning(
                 "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
                 exc_info=True,

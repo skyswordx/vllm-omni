@@ -228,12 +228,17 @@ class OmniGPUWorkerBase(GPUWorker):
         else:
             self._merged_lora_prior_incomplete = None
 
-    def finish_weight_update(self) -> None:
+    def finish_weight_update(self, update_id: str | None = None) -> None:
         """End failed merged sessions so the trainer can publish a new adapter.
 
         Keep this cleanup on the public worker/engine lifecycle: the vLLM
         version pinned by vLLM-Omni does not provide ``_end_weight_update``.
         """
+        if update_id is not None:
+            if not isinstance(update_id, str) or not update_id.strip():
+                raise ValueError("update_id must be a non-empty string")
+            if getattr(self, "_weight_update_id", None) != update_id:
+                raise ValueError("finish_weight_update update_id does not match the active session")
         try:
             super().finish_weight_update()
             self._weight_update_id = None

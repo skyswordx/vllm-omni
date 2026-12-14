@@ -52,3 +52,37 @@ def test_valid_object_forwards_backend_payload(endpoint):
 
     assert response.status_code == 200
     call.assert_awaited_once_with(payload)
+
+
+def test_control_routes_and_error_sanitization():
+    engine = SimpleNamespace(
+        finish_weight_update=AsyncMock(return_value={"outcome": "COMMITTED", "weight_version": "6"}),
+        abort_weight_update=AsyncMock(return_value={"outcome": "ABORTED", "aborted": True}),
+        get_weight_version=AsyncMock(return_value="6"),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = engine
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert (
+            client.post("/finish_weight_update", json={"weight_version": "6", "update_id": "u1"}).json()[
+                "weight_version"
+            ]
+            == "6"
+        )
+        engine.finish_weight_update.assert_awaited_once_with(weight_version="6", update_id="u1")
+        assert client.post("/finish_weight_update").status_code == 200
+        assert client.post("/finish_weight_update", json={"weight_version": True}).status_code == 400
+
+        assert client.post("/abort_weight_update", json={"update_id": "u1"}).json()["outcome"] == "ABORTED"
+        engine.abort_weight_update.assert_awaited_once_with(update_id="u1")
+
+        assert client.get("/get_weight_version").json() == {"weight_version": "6"}
+
+        engine.abort_weight_update.side_effect = RuntimeError("secret-internal-trace")
+        resp = client.post("/abort_weight_update")
+        assert resp.status_code == 500 and "secret-internal-trace" not in resp.text
+
+        engine.finish_weight_update.side_effect = ValueError("secret-val-trace")
+        resp_val = client.post("/finish_weight_update", json={"update_id": "u1"})
+        assert resp_val.status_code == 400 and "secret-val-trace" not in resp_val.text

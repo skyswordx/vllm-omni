@@ -710,5 +710,111 @@ def test_worker_rejects_pipeline_without_reload_metadata():
         worker._init_weight_transfer_engine()
 
 
+def test_diffusion_worker_inplace_reload_and_update_id_validation():
+    mock_engine = MagicMock()
+    mock_worker = _bare_diffusion_worker(engine=mock_engine, model=MagicMock())
+    mock_worker.start_weight_update(update_id="u-mock")
+    mock_engine.start_weight_update.assert_called_once()
+    mock_worker.finish_weight_update(update_id="u-mock")
+
+    engine = MagicMock(_packed_consumer=MagicMock())
+    worker = _bare_diffusion_worker(engine=engine, model=SimpleNamespace(supports_inplace_weight_reload=True))
+    worker.start_weight_update(update_id="u1")
+    engine.start_weight_update.assert_not_called()
+    assert not worker.has_incomplete_weight_update()
+    worker.update_weights({"names": ["w"]})
+    assert worker.has_incomplete_weight_update()
+    with pytest.raises(ValueError, match="does not match"):
+        worker.finish_weight_update(update_id="wrong")
+    worker.finish_weight_update(update_id="u1")
+    assert engine._packed_consumer is None and not worker.has_incomplete_weight_update()
+
+    consumer = MagicMock()
+    abort_engine = MagicMock(spec=["reset_weight_update_target"], _packed_consumer=consumer)
+    abort_worker = _bare_diffusion_worker(
+        engine=abort_engine, model=SimpleNamespace(supports_inplace_weight_reload=True)
+    )
+    abort_worker.start_weight_update(update_id="u2")
+    assert abort_worker.abort_weight_update(update_id="u2") is True
+    consumer.close.assert_called_once()
+    assert abort_engine._packed_consumer is None and not abort_worker.has_incomplete_weight_update()
+
+    abort_engine.reset_weight_update_target.side_effect = RuntimeError("cleanup failed")
+    abort_worker.start_weight_update(update_id="u3")
+    assert abort_worker.abort_weight_update(update_id="u3") is True
+    assert abort_worker.has_incomplete_weight_update() is True
+
+
+def test_ar_worker_finish_weight_update_validates_update_id(monkeypatch):
+    from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    delegated: list[bool] = []
+    monkeypatch.setattr(
+        GPUWorker, "_start_weight_update", lambda self, is_draft=False: setattr(self, "_weight_update_active", True)
+    )
+    monkeypatch.setattr(GPUWorker, "finish_weight_update", lambda self: delegated.append(True))
+    worker = object.__new__(OmniGPUWorkerBase)
+    worker.vllm_config = VllmConfig()
+    worker.weight_transfer_engine = MagicMock()
+    worker._weight_update_active = False
+    worker.start_weight_update_with_id("u-ar")
+    with pytest.raises(ValueError, match="does not match"):
+        worker.finish_weight_update(update_id="wrong")
+    assert delegated == [] and worker._weight_update_active is True
+    worker.finish_weight_update(update_id="u-ar")
+    assert delegated == [True]
+
+
+def test_async_omni_version_abort_and_chunk_failure_retry(monkeypatch):
+    import asyncio
+
+    omni = _omni_with_stages([SimpleNamespace(weight_transfer_config={"backend": "ipc"})])
+    replies: dict[str, list[object]] = {
+        "start_weight_update": [[None]],
+        "start_weight_update_with_id": [[None]],
+        "update_weights": [[None]],
+        "finish_weight_update": [[None]],
+        "abort_weight_update": [[False]],
+        "has_incomplete_weight_update": [[False]],
+    }
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def _rpc(*, method: str, args: tuple[object, ...] = (), stage_ids: list[int] | None = None):
+        calls.append((method, args))
+        return replies[method]
+
+    monkeypatch.setattr(omni, "collective_rpc", _rpc)
+    asyncio.run(omni.start_weight_update())
+    assert asyncio.run(omni.finish_weight_update())["weight_version"] == "1"
+    calls.clear()
+    asyncio.run(omni.start_weight_update(update_id="u1"))
+    assert asyncio.run(omni.start_weight_update(update_id="u1"))["outcome"] == "IN_PROGRESS" and len(calls) == 1
+    with pytest.raises(ValueError, match="does not match"):
+        asyncio.run(omni.update_weights({"names": ["w"], "update_id": "foreign"}))
+    assert omni._active_update_id == "u1"
+    assert (
+        asyncio.run(omni.abort_weight_update(update_id="wrong"))["outcome"] == "NOOP" and omni._active_update_id == "u1"
+    )
+    replies["abort_weight_update"] = [[True]]
+    assert asyncio.run(omni.abort_weight_update(update_id="u1"))["outcome"] == "ROLLED_BACK"
+    asyncio.run(omni.start_weight_update(update_id="u2"))
+    replies["has_incomplete_weight_update"] = [[True]]
+    assert asyncio.run(omni.abort_weight_update(update_id="u2"))["outcome"] == "ABORTED"
+    asyncio.run(omni.start_weight_update(update_id="u3"))
+    replies["update_weights"] = [{"supported": False, "error": "chunk failed"}]
+    with pytest.raises(RuntimeError, match="chunk failed"):
+        asyncio.run(omni.update_weights({"names": ["w"]}))
+    assert omni._active_update_id is None
+    replies["update_weights"] = [[None]]
+    calls.clear()
+    asyncio.run(omni.start_weight_update(update_id="u3"))
+    assert ("start_weight_update_with_id", ("u3",)) in calls
+    assert asyncio.run(omni.finish_weight_update(weight_version="7", update_id="u3"))["weight_version"] == "7"
+    assert ("finish_weight_update", ("u3",)) in calls and asyncio.run(omni.get_weight_version()) == "7"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
