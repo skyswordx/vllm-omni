@@ -17,7 +17,7 @@ CUDA IPC handles (see ``IPCWeightTransferUpdateInfo``).
 import json
 from http import HTTPStatus
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 from vllm.logger import init_logger
 
@@ -64,10 +64,10 @@ async def init_weight_transfer_engine(request: Request):
         engine = _get_engine_client(request)
         await engine.init_weight_transfer_engine(init_info)
         return JSONResponse(content={"message": "Weight transfer initialized"})
-    except Exception as err:
+    except Exception:
         logger.exception("Failed to initialize weight transfer engine")
         return JSONResponse(
-            content={"error": f"Failed to initialize: {err}"},
+            content={"error": "Failed to initialize weight transfer engine"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
 
@@ -105,16 +105,22 @@ async def start_weight_update(request: Request):
 
     try:
         engine = _get_engine_client(request)
-        if update_id is not None:
-            await engine.start_weight_update(update_id=update_id)
-        else:
-            await engine.start_weight_update()
-        return JSONResponse(content={"message": "Weight update started"})
-    except Exception as err:
+        info = await (
+            engine.start_weight_update(update_id=update_id) if update_id is not None else engine.start_weight_update()
+        )
+        resp: dict[str, object] = {"message": "Weight update started"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
+    except ValueError:
+        logger.warning("Invalid start_weight_update request", exc_info=True)
+        return JSONResponse(
+            content={"error": "Invalid start_weight_update request"}, status_code=HTTPStatus.BAD_REQUEST
+        )
+    except Exception:
         logger.exception("Failed to start weight update")
         return JSONResponse(
-            content={"error": f"Failed to start weight update: {err}"},
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            content={"error": "Failed to start weight update"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
         )
 
 
@@ -152,24 +158,81 @@ async def update_weights(request: Request):
         engine = _get_engine_client(request)
         await engine.update_weights(update_info)
         return JSONResponse(content={"message": "Weights updated"})
-    except Exception as err:
+    except ValueError:
+        logger.warning("Invalid update_weights request", exc_info=True)
+        return JSONResponse(
+            content={"error": "Invalid update_weights request"},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    except Exception:
         logger.exception("Failed to update weights")
         return JSONResponse(
-            content={"error": f"Failed to update weights: {err}"},
+            content={"error": "Failed to update weights"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
 
 
 @router.post("/finish_weight_update")
-async def finish_weight_update(request: Request):
+async def finish_weight_update(request: Request, body: dict[str, object] | None = Body(default=None)):
     """Finish the current weight update session across all stages."""
+    payload = body or {}
+    kwargs: dict[str, object] = {}
+    if (raw_v := payload.get("weight_version")) is not None:
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (str, int)) or not str(raw_v).strip():
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST, detail="'weight_version' must be a non-empty string"
+            )
+        kwargs["weight_version"] = str(raw_v)
+    if (update_id := payload.get("update_id")) is not None:
+        kwargs["update_id"] = update_id
     try:
-        engine = _get_engine_client(request)
-        await engine.finish_weight_update()
-        return JSONResponse(content={"message": "Weight update finished"})
-    except Exception as err:
+        info = await _get_engine_client(request).finish_weight_update(**kwargs)
+        resp: dict[str, object] = {"message": "Weight update finished"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
+    except ValueError:
+        logger.warning("Invalid finish_weight_update request", exc_info=True)
+        return JSONResponse(
+            content={"error": "Invalid finish_weight_update request"}, status_code=HTTPStatus.BAD_REQUEST
+        )
+    except Exception:
         logger.exception("Failed to finish weight update")
         return JSONResponse(
-            content={"error": f"Failed to finish weight update: {err}"},
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            content={"error": "Failed to finish weight update"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+        )
+
+
+@router.post("/abort_weight_update")
+async def abort_weight_update(request: Request, body: dict[str, object] | None = Body(default=None)):
+    update_id = body.get("update_id") if body else None
+    try:
+        engine = _get_engine_client(request)
+        info = await (
+            engine.abort_weight_update(update_id=update_id) if update_id is not None else engine.abort_weight_update()
+        )
+        resp: dict[str, object] = {"message": "Weight update aborted"}
+        if isinstance(info, dict):
+            resp.update(info)
+        return JSONResponse(content=resp)
+    except ValueError:
+        logger.warning("Invalid abort_weight_update request", exc_info=True)
+        return JSONResponse(
+            content={"error": "Invalid abort_weight_update request"}, status_code=HTTPStatus.BAD_REQUEST
+        )
+    except Exception:
+        logger.exception("Failed to abort weight update")
+        return JSONResponse(
+            content={"error": "Failed to abort weight update"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+        )
+
+
+@router.get("/get_weight_version")
+async def get_weight_version(request: Request):
+    try:
+        return JSONResponse(content={"weight_version": str(await _get_engine_client(request).get_weight_version())})
+    except Exception:
+        logger.exception("Failed to query weight version")
+        return JSONResponse(
+            content={"error": "Failed to query weight version"}, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
         )

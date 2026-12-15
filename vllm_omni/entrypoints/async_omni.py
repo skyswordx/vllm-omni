@@ -133,6 +133,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     _idle_transition: asyncio.Task[None] | None = None
     _idle_error: BaseException | None = None
     _idle_closed: bool = False
+    _weight_version: str = "0"
+    _active_update_id: str | None = None
 
     def _create_engine(self, **engine_kwargs: Any) -> AsyncOmniEngine:
         return AsyncOmniEngine(**engine_kwargs)
@@ -2003,16 +2005,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 raise RuntimeError(f"{method} failed on a stage: {result.get('error', result)}")
         return results
 
+    @staticmethod
+    def _any_rpc_flag(value: object) -> bool:
+        return any(AsyncOmni._any_rpc_flag(x) for x in value) if isinstance(value, (list, tuple)) else bool(value)
+
+    async def get_weight_version(self) -> str:
+        return self._weight_version
+
     async def init_weight_transfer_engine(self, init_info: dict) -> None:
         """Initialize weight transfer mechanism across all stages.
 
         Args:
             init_info: Backend-specific initialization information
         """
-        await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
+        await self._weight_transfer_rpc("init_weight_transfer_engine", (getattr(init_info, "init_info", init_info),))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
-    async def start_weight_update(self, update_id: str | None = None) -> None:
+    async def start_weight_update(self, update_id: str | None = None) -> dict[str, str]:
         """Start a new weight update session across configured stages.
 
         Each worker delegates preparation to its configured WTE backend,
@@ -2020,13 +2029,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         is supplied, workers tag the active session so an interrupted start can
         be aborted only by the matching caller.
         """
-        if update_id is None:
-            await self._weight_transfer_rpc("start_weight_update")
-        else:
+        if update_id is not None:
             if not isinstance(update_id, str) or not update_id.strip():
                 raise ValueError("update_id must be a non-empty string")
+            if self._active_update_id == update_id:
+                return {"outcome": "IN_PROGRESS", "weight_version": self._weight_version, "update_id": update_id}
             await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
+        else:
+            await self._weight_transfer_rpc("start_weight_update")
+        self._active_update_id = update_id
         logger.info("[%s] Weight update session started", self._name)
+        resp = {"outcome": "IN_PROGRESS", "weight_version": self._weight_version}
+        if update_id is not None:
+            resp["update_id"] = update_id
+        return resp
 
     async def update_weights(self, update_info: dict) -> None:
         """Send weight update chunk to all stages.
@@ -2034,22 +2050,69 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         Args:
             update_info: Backend-specific update information containing weight data
         """
-        await self._weight_transfer_rpc("update_weights", (update_info,))
+        payload = getattr(update_info, "update_info", update_info)
+        if isinstance(payload, dict) and payload.get("update_id") is not None:
+            if self._active_update_id is not None and payload["update_id"] != self._active_update_id:
+                raise ValueError("update_weights update_id does not match the active session")
+        try:
+            await self._weight_transfer_rpc("update_weights", (payload,))
+        except BaseException:
+            self._active_update_id = None
+            raise
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
+    async def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        update_id: str | None = None,
+    ) -> dict[str, str]:
         """Finish the current weight update session across all stages.
 
         Calls ``finish_weight_update()`` on every stage's worker, finalizing
-        the weight transfer and resetting the update target.
+        the weight transfer, advancing ``_weight_version``, and resetting the
+        update target.
 
         Args:
-            weight_version: Accepted for upstream ``EngineClient`` protocol
-                compatibility (RLHF weight-transfer routers pass it positionally).
-                Currently unused by omni stages.
+            weight_version: Optional committed policy version string.
+            update_id: Optional session token validated against active workers.
         """
-        await self._weight_transfer_rpc("finish_weight_update")
-        logger.info("[%s] Weight update session finished", self._name)
+        if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
+            raise ValueError("update_id must be a non-empty string")
+        if weight_version is not None and (not isinstance(weight_version, str) or not weight_version.strip()):
+            raise ValueError("weight_version must be a non-empty string")
+        active_id = self._active_update_id
+        if update_id is not None and active_id is not None and active_id != update_id:
+            raise ValueError("finish_weight_update update_id does not match the active session")
+        effective_id = update_id if update_id is not None else active_id
+        try:
+            await self._weight_transfer_rpc("finish_weight_update", (effective_id,) if effective_id is not None else ())
+        except BaseException:
+            if update_id is None or active_id == update_id:
+                self._active_update_id = None
+            raise
+        cur = self._weight_version
+        new_ver = weight_version if weight_version is not None else (str(int(cur) + 1) if cur.isdigit() else f"{cur}+1")
+        self._weight_version = new_ver
+        self._active_update_id = None
+        logger.info("[%s] Weight update session finished (weight_version=%s)", self._name, new_ver)
+        resp = {"outcome": "COMMITTED", "weight_version": new_ver}
+        if effective_id is not None:
+            resp["update_id"] = effective_id
+        return resp
+
+    async def abort_weight_update(self, update_id: str | None = None) -> dict[str, object]:
+        if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
+            raise ValueError("update_id must be a non-empty string")
+        results = await self._weight_transfer_rpc("abort_weight_update", (update_id,) if update_id is not None else ())
+        if not self._any_rpc_flag(results):
+            if update_id is None or self._active_update_id == update_id:
+                self._active_update_id = None
+            return {"outcome": "NOOP", "aborted": False, "rolled_back": False, "weight_version": self._weight_version}
+        self._active_update_id = None
+        rolled_back = not self._any_rpc_flag(await self._weight_transfer_rpc("has_incomplete_weight_update"))
+        outcome = "ROLLED_BACK" if rolled_back else "ABORTED"
+        logger.info("[%s] Weight update session aborted (outcome=%s)", self._name, outcome)
+        return {"outcome": outcome, "aborted": True, "rolled_back": rolled_back, "weight_version": self._weight_version}
 
     async def do_log_stats(self) -> None:
         """Log statistics.
